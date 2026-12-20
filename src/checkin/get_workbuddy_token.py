@@ -5,8 +5,8 @@ WorkBuddy 桌面端 Token 自动获取脚本
 功能：
   1. 自动定位登录态文件（LOCALAPPDATA 优先，APPDATA 回退）
   2. 解析 JSON，提取 accessToken / refreshToken 及有效期
-  3. 默认输出 accessToken 与剩余有效期
-  4. 支持 --copy 将 accessToken 复制到剪贴板（Windows）
+  3. 默认输出 accessToken、refreshToken 及各自剩余有效期
+  4. 支持 --copy 将完整格式 accessToken#refreshToken 复制到剪贴板（Windows）
   5. 支持 --out <file> 将 token 导出到文件
   6. 支持 --refresh 实验性刷新：走 Keycloak 标准协议用 refreshToken 换新 token，
      成功后自动备份原文件并回写（未公开接口，可能随官方版本失效）
@@ -26,6 +26,7 @@ WorkBuddy 桌面端 Token 自动获取脚本
 import argparse
 import base64
 import json
+import glob
 import os
 import plistlib
 import re
@@ -310,13 +311,34 @@ def _windows_registry_runtimes():
                 continue
 
 
+def _latest_app_runtime(base_dir):
+    """WorkBuddy.exe 是启动器；真正支持 -e 的是 versions/<ver>/WorkBuddy-app.exe。"""
+    pattern = os.path.join(base_dir, "versions", "*", "WorkBuddy-app.exe")
+    apps = [p for p in glob.glob(pattern)
+            if os.path.isfile(p) and not os.path.basename(os.path.dirname(p)).startswith(".")]
+    if not apps:
+        return None
+
+    def version_key(path):
+        parts = re.findall(r"\d+", os.path.basename(os.path.dirname(path)))
+        return tuple(int(p) for p in parts) or (0,)
+
+    return os.path.abspath(max(apps, key=version_key))
+
+
+def _prefer_app_runtime(path):
+    """如果拿到的是启动器，自动换成同级 versions 下最新的 WorkBuddy-app.exe。"""
+    app = _latest_app_runtime(os.path.dirname(path))
+    return app or path
+
+
 def find_workbuddy_runtime():
     override = os.environ.get("WORKBUDDY_EXE")
     if override:
         path = os.path.abspath(os.path.expanduser(override))
         if not os.path.isfile(path) or (os.name != "nt" and not os.access(path, os.X_OK)):
             raise AuthError("INVALID_RUNTIME_PATH")
-        return path
+        return _prefer_app_runtime(path)
     home = os.path.expanduser("~")
     candidates = []
     if sys.platform == "win32":
@@ -330,12 +352,12 @@ def find_workbuddy_runtime():
                       for root in ("/Applications", os.path.join(home, "Applications"))]
     for path in candidates:
         if path and os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
-            return os.path.abspath(path)
+            return _prefer_app_runtime(os.path.abspath(path))
     if sys.platform == "win32":
         with closing(_windows_registry_runtimes()) as entries:
             registered = next(entries, None)
         if registered:
-            return registered
+            return _prefer_app_runtime(registered)
     raise AuthError("RUNTIME_NOT_FOUND")
 
 
@@ -440,7 +462,9 @@ def decrypt_auth_fields(auth: dict) -> dict:
         try:
             out["refreshToken"] = _decrypt_field(auth["refreshToken"], exe)
         except AuthError as e:
-            print(f"[警告] refreshToken 解密失败: {e}", file=sys.stderr)
+            # 解不开就置空，避免把加密对象当成 token 拼进输出
+            out["refreshToken"] = ""
+            print(f"[警告] refreshToken 解密失败，本次无法输出刷新令牌: {e}", file=sys.stderr)
     return out
 
 
@@ -578,7 +602,8 @@ def write_back_auth_file(path: str, auth: dict, new_tokens: dict, info=sys.stdou
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="自动获取 WorkBuddy 桌面端 Token")
-    parser.add_argument("--copy", action="store_true", help="将 accessToken 复制到剪贴板（Windows）")
+    parser.add_argument("--copy", action="store_true",
+                        help="将完整格式 accessToken#refreshToken 复制到剪贴板（Windows）")
     parser.add_argument("--out", metavar="FILE", help="将 token 信息导出为 JSON 文件")
     parser.add_argument("--refresh", action="store_true",
                         help="[实验性] 用 refreshToken 换取新 token 并回写登录态文件")
@@ -624,11 +649,11 @@ def main() -> None:
     access = auth["accessToken"]
     refresh_tok = auth.get("refreshToken") or ""
     expires_at = auth.get("expiresAt")
+    # JWT 只含 A-Za-z0-9._~- 和 =，不含 #，可安全用作访问/刷新令牌分隔符
+    env_line = f"{access}#{refresh_tok}" if refresh_tok else access
 
     # ------- 环境变量格式输出：accessToken#refreshToken -------
     if args.env:
-        # JWT 只含 A-Za-z0-9._~- 和 =，不含 #，可安全用作访问/刷新令牌分隔符
-        env_line = f"{access}#{refresh_tok}" if refresh_tok else access
         print(env_line)
         if args.copy:
             ret = os.system(f'powershell -NoProfile -Command "Set-Clipboard -Value \'{env_line}\'"')
@@ -644,19 +669,26 @@ def main() -> None:
     print("-" * 60)
     print("accessToken:")
     print(access)
-    print("-" * 60)
     if expires_at:
         print(f"剩余有效期：{format_remaining(expires_at)}")
-    if auth.get("refreshToken"):
+    print("-" * 60)
+    if refresh_tok:
+        print("refreshToken:")
+        print(refresh_tok)
         re_at = auth.get("refreshExpiresAt")
         if re_at:
             print(f"refreshToken 剩余有效期：{format_remaining(re_at)}")
+    else:
+        print("refreshToken：未找到（401 时无法自动刷新，请在客户端重新登录后重新获取）")
+    print("-" * 60)
+    print("环境变量格式（accessToken#refreshToken，整行复制）：")
+    print(env_line)
 
     # ------- 可选动作：复制到剪贴板 -------
     if args.copy:
         # 通过 PowerShell 原生剪贴板命令复制，无需第三方依赖
-        ret = os.system(f'powershell -NoProfile -Command "Set-Clipboard -Value \'{access}\'"')
-        print("[完成] accessToken 已复制到剪贴板" if ret == 0 else "[警告] 复制到剪贴板失败", file=sys.stderr)
+        ret = os.system(f'powershell -NoProfile -Command "Set-Clipboard -Value \'{env_line}\'"')
+        print("[完成] 完整格式已复制到剪贴板" if ret == 0 else "[警告] 复制到剪贴板失败", file=sys.stderr)
 
     # ------- 可选动作：导出 JSON 文件 -------
     if args.out:
